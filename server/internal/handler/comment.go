@@ -379,7 +379,8 @@ var (
 // The default newest-comment cap restores complete threads within a context budget
 // or drops each incomplete thread as a unit and sets HeaderCommentsTruncated.
 //
-// roots_only provides activity metadata; summary clips bodies. thread accepts a
+// roots_only provides activity metadata; root_limit pages the roots by creation
+// time without restricting their descendants. summary clips bodies. thread accepts a
 // root or descendant anchor; tail limits replies while retaining the root. recent
 // limits whole active threads, not individual comments. Resolved-thread folding
 // requires complete threads and cannot combine with partial-thread projections.
@@ -498,9 +499,18 @@ func (h *Handler) ListComments(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "roots_only and tail are mutually exclusive")
 		return
 	}
-	if rootsOnly && (beforeTimeStr != "" || beforeIDStr != "") {
-		writeError(w, http.StatusBadRequest, "roots_only does not support before / before_id")
-		return
+	rootLimit := 0
+	if q.Has("root_limit") {
+		if !rootsOnly || sinceTime.Valid {
+			writeError(w, http.StatusBadRequest, "root_limit requires roots_only=true and cannot be combined with since")
+			return
+		}
+		n, err := strconv.Atoi(q.Get("root_limit"))
+		if err != nil || n < 1 || n > 100 {
+			writeError(w, http.StatusBadRequest, "invalid root_limit parameter; expected an integer from 1 to 100")
+			return
+		}
+		rootLimit = n
 	}
 	if threadStr != "" && recentStr != "" {
 		writeError(w, http.StatusBadRequest, "thread and recent are mutually exclusive")
@@ -514,13 +524,9 @@ func (h *Handler) ListComments(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "before and before_id must be set together (composite cursor)")
 		return
 	}
-	// Cursor needs either a recent window (thread cursor) or a tailed thread
-	// (reply cursor). A bare cursor would otherwise fall through to the
-	// default / since path — returning a full timeline that the caller did
-	// not ask for. Reject loudly so the API surface matches the documented
-	// semantics.
-	if beforeTimeStr != "" && recentStr == "" && (threadStr == "" || tailStr == "") {
-		writeError(w, http.StatusBadRequest, "before / before_id require recent (thread cursor) or thread + tail (reply cursor)")
+	// A bare cursor must not fall through to an unpaged timeline or root list.
+	if beforeTimeStr != "" && rootLimit == 0 && recentStr == "" && (threadStr == "" || tailStr == "") {
+		writeError(w, http.StatusBadRequest, "before / before_id require recent, roots_only + root_limit or thread + tail")
 		return
 	}
 
@@ -576,7 +582,7 @@ func (h *Handler) ListComments(w http.ResponseWriter, r *http.Request) {
 		threadTailSet = true
 	}
 
-	result, err := h.fetchCommentsForList(r.Context(), fetchCommentsArgs{
+	args := fetchCommentsArgs{
 		Issue:         issue,
 		Since:         sinceTime,
 		ThreadAnchor:  threadStr,
@@ -587,7 +593,9 @@ func (h *Handler) ListComments(w http.ResponseWriter, r *http.Request) {
 		BeforeAt:      beforeCursor,
 		BeforeID:      beforeUUID,
 		RootsOnly:     rootsOnly,
-	})
+		RootLimit:     rootLimit,
+	}
+	result, err := h.fetchCommentsForList(r.Context(), args)
 	if err != nil {
 		switch err {
 		case errCommentThreadNotFound:
@@ -602,7 +610,13 @@ func (h *Handler) ListComments(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	result.Comments = filterHiddenDelegatedFailureComments(result.Comments, result.RootStats, threadStr, rootsOnly)
+	result.Comments, err = h.filterHiddenDelegatedFailureComments(r.Context(), args, result)
+	if err != nil {
+		if !writeQueryCancellation(w, r, err) {
+			writeError(w, http.StatusInternalServerError, "failed to list comments")
+		}
+		return
+	}
 
 	// Apply the resolve-aware fold before anything keys off the comment set
 	// (reaction/attachment grouping, the response array): folding drops comments,
@@ -671,13 +685,9 @@ func (h *Handler) ListComments(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Emit the next cursor as response headers when the page is likely not
-	// the last one. The cursor's meaning is context-dependent: under recent
-	// it points at the oldest thread in the page (next page = older threads);
-	// under thread + tail it points at the oldest reply in the page (next
-	// page = older replies in the same thread). Headers stay out of the JSON
-	// body so the default flat-array response shape — which the desktop UI
-	// and existing callers depend on — is unchanged.
+	// Keep the next cursor in headers to preserve the flat JSON array.
+	// recent pages by thread activity, root_limit by root creation time,
+	// and thread + tail by reply creation time within the same thread.
 	if result.NextBefore != "" && result.NextBeforeID != "" {
 		w.Header().Set("X-Multica-Next-Before", result.NextBefore)
 		w.Header().Set("X-Multica-Next-Before-Id", result.NextBeforeID)
@@ -701,6 +711,7 @@ type fetchCommentsArgs struct {
 	Issue         db.Issue
 	Since         pgtype.Timestamptz
 	RootsOnly     bool
+	RootLimit     int
 	ThreadAnchor  string
 	ThreadTail    int
 	ThreadTailSet bool
@@ -710,10 +721,8 @@ type fetchCommentsArgs struct {
 	BeforeID      pgtype.UUID
 }
 
-// fetchCommentsResult carries both the materialised comments and (for the
-// recent/thread-grouped path) the cursor to use for the next page. Cursor
-// fields are empty strings when there is no next page or the path does not
-// support cursors.
+// fetchCommentsResult carries the materialised comments and an optional
+// next-page cursor. Unpaged reads leave both cursor fields empty.
 type fetchCommentsResult struct {
 	Comments     []db.Comment
 	NextBefore   string
@@ -1088,21 +1097,30 @@ func (h *Handler) fetchCommentsForList(ctx context.Context, args fetchCommentsAr
 			}, nil
 		}
 
-		// A display read, so it may lag primary: the caller has already loaded
-		// and access-checked the issue on primary.
-		rows, err := dbreader.Read(ctx, h.ReadSelector, dbreader.BusinessIssueCommentRoots, dbreader.EventualConsistency,
+		// Keep every cursor page on primary so lag cannot hide roots behind
+		// the next cursor. The unpaged display read may still use the replica.
+		limit := commentHardCap
+		consistency := dbreader.EventualConsistency
+		if args.RootLimit > 0 {
+			limit = args.RootLimit
+			consistency = dbreader.StrongConsistency
+		}
+		rows, err := dbreader.Read(ctx, h.ReadSelector, dbreader.BusinessIssueCommentRoots, consistency,
 			func(ctx context.Context, q *db.Queries) ([]db.ListRootCommentsForIssueRow, error) {
 				return q.ListRootCommentsForIssue(ctx, db.ListRootCommentsForIssueParams{
 					IssueID:     issue.ID,
 					WorkspaceID: issue.WorkspaceID,
-					RowLimit:    commentProbeLimit(),
+					HasCursor:   args.HasCursor,
+					BeforeAt:    args.BeforeAt,
+					BeforeID:    args.BeforeID,
+					RowLimit:    int32(limit) + 1,
 				})
 			})
 		if err != nil {
 			return fetchCommentsResult{}, err
 		}
-		truncated := len(rows) > commentHardCap
-		if truncated {
+		hasMore := len(rows) > limit
+		if hasMore {
 			// The SQL returns selected roots chronologically after taking the
 			// newest probe window, so the overflow row is the oldest.
 			rows = rows[1:]
@@ -1125,9 +1143,14 @@ func (h *Handler) fetchCommentsForList(ctx context.Context, args fetchCommentsAr
 				ResolutionContent: r.ResolutionContent,
 			}
 		}
-		return fetchCommentsResult{
-			Comments: comments, RootStats: stats, CommentsTruncated: truncated,
-		}, nil
+		result := fetchCommentsResult{Comments: comments, RootStats: stats}
+		if hasMore && args.RootLimit > 0 {
+			result.NextBefore = rows[0].CreatedAt.Time.UTC().Format(time.RFC3339Nano)
+			result.NextBeforeID = uuidToString(rows[0].ID)
+		} else {
+			result.CommentsTruncated = hasMore
+		}
+		return result, nil
 	}
 
 	// Since reads keep their chronological page shape. A probe makes the cap
@@ -4668,31 +4691,42 @@ func (h *Handler) UnresolveComment(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, resp)
 }
 
+func (h *Handler) recoveryParentsWithReplies(ctx context.Context, issue db.Issue, ids []pgtype.UUID) ([]pgtype.UUID, error) {
+	return h.Queries.ListCommentParentsWithRepliesForIssue(ctx, db.ListCommentParentsWithRepliesForIssueParams{
+		ParentIds:   ids,
+		IssueID:     issue.ID,
+		WorkspaceID: issue.WorkspaceID,
+	})
+}
+
 // filterHiddenDelegatedFailureComments omits childless platform recovery
 // outbox rows from comment list endpoints (such as `multica issue comment list`)
 // unless the caller explicitly anchored `--thread` on that row or the row has
 // legacy replies attached to it (MUL-10854).
-func filterHiddenDelegatedFailureComments(
-	comments []db.Comment,
-	rootStats map[string]rootStat,
-	threadAnchor string,
-	rootsOnly bool,
-) []db.Comment {
-	if len(comments) == 0 {
-		return comments
-	}
-	hasRecovery := false
+func (h *Handler) filterHiddenDelegatedFailureComments(ctx context.Context, args fetchCommentsArgs, result fetchCommentsResult) ([]db.Comment, error) {
+	comments := result.Comments
+	var recoveryIDs []pgtype.UUID
 	for _, c := range comments {
 		if service.IsDelegatedFailureRecoveryComment(c) {
-			hasRecovery = true
-			break
+			recoveryIDs = append(recoveryIDs, c.ID)
 		}
 	}
-	if !hasRecovery {
-		return comments
+	if len(recoveryIDs) == 0 {
+		return comments, nil
 	}
 
 	hasChild := make(map[string]bool)
+	// A reply to a legacy recovery row may be on a different tail page.
+	// Check the whole issue once so page size cannot change visibility.
+	if args.ThreadTailSet {
+		parents, err := h.recoveryParentsWithReplies(ctx, args.Issue, recoveryIDs)
+		if err != nil {
+			return nil, err
+		}
+		for _, id := range parents {
+			hasChild[uuidToString(id)] = true
+		}
+	}
 	for _, c := range comments {
 		if c.ParentID.Valid {
 			hasChild[uuidToString(c.ParentID)] = true
@@ -4706,15 +4740,15 @@ func filterHiddenDelegatedFailureComments(
 			continue
 		}
 		cid := uuidToString(c.ID)
-		if (threadAnchor != "" && cid == threadAnchor) || hasChild[cid] {
+		if (args.ThreadAnchor != "" && cid == args.ThreadAnchor) || hasChild[cid] {
 			filtered = append(filtered, c)
 			continue
 		}
-		if rootsOnly {
-			if st, ok := rootStats[cid]; ok && st.ReplyCount > 0 {
+		if args.RootsOnly {
+			if st, ok := result.RootStats[cid]; ok && st.ReplyCount > 0 {
 				filtered = append(filtered, c)
 			}
 		}
 	}
-	return filtered
+	return filtered, nil
 }

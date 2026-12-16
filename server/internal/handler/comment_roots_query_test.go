@@ -110,11 +110,17 @@ func TestListRootCommentsQueries_ThreadShapes(t *testing.T) {
 	wantC := rootQueryWant{id: rootC, replies: 1, lastActivity: at(21), resolutionID: c1, resolution: "c1"}
 	wantD := rootQueryWant{id: rootD, replies: 0, lastActivity: at(25)}
 
-	all := func(limit int32) []db.ListRootCommentsForIssueRow {
+	page := func(limit int32, before *db.ListRootCommentsForIssueRow) []db.ListRootCommentsForIssueRow {
 		t.Helper()
-		rows, err := q.ListRootCommentsForIssue(ctx, db.ListRootCommentsForIssueParams{
+		params := db.ListRootCommentsForIssueParams{
 			IssueID: parseUUID(issueID), WorkspaceID: parseUUID(testWorkspaceID), RowLimit: limit,
-		})
+		}
+		if before != nil {
+			params.HasCursor = true
+			params.BeforeAt = before.CreatedAt
+			params.BeforeID = before.ID
+		}
+		rows, err := q.ListRootCommentsForIssue(ctx, params)
 		if err != nil {
 			t.Fatalf("ListRootCommentsForIssue: %v", err)
 		}
@@ -178,9 +184,13 @@ func TestListRootCommentsQueries_ThreadShapes(t *testing.T) {
 		return out
 	}
 
-	check("all roots", fromAll(all(100)), wantA, wantB, wantC, wantD)
+	check("all roots", fromAll(page(100, nil)), wantA, wantB, wantC, wantD)
 	// row_limit keeps the newest roots, returned oldest first.
-	check("row_limit window", fromAll(all(2)), wantC, wantD)
+	first := page(2, nil)
+	check("row_limit window", fromAll(first), wantC, wantD)
+	second := page(2, &first[0])
+	check("before oldest root in first window", fromAll(second), wantA, wantB)
+	check("before first root", fromAll(page(2, &second[0])))
 	// since keeps the oldest roots after the cut, still with full-subtree stats.
 	check("since + row_limit", fromSince(since(5, 2)), wantB, wantC)
 	check("since all", fromSince(since(5, 100)), wantB, wantC, wantD)

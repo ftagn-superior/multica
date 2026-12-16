@@ -972,6 +972,41 @@ func (q *Queries) ListCommentOriginsForIssue(ctx context.Context, arg ListCommen
 	return items, nil
 }
 
+const listCommentParentsWithRepliesForIssue = `-- name: ListCommentParentsWithRepliesForIssue :many
+SELECT DISTINCT parent_id FROM comment
+WHERE parent_id = ANY($1::uuid[])
+  AND issue_id = $2
+  AND workspace_id = $3
+`
+
+type ListCommentParentsWithRepliesForIssueParams struct {
+	ParentIds   []pgtype.UUID `json:"parent_ids"`
+	IssueID     pgtype.UUID   `json:"issue_id"`
+	WorkspaceID pgtype.UUID   `json:"workspace_id"`
+}
+
+// A reply can be on another page. Only children in the same issue and
+// workspace make a recovery comment visible.
+func (q *Queries) ListCommentParentsWithRepliesForIssue(ctx context.Context, arg ListCommentParentsWithRepliesForIssueParams) ([]pgtype.UUID, error) {
+	rows, err := q.db.Query(ctx, listCommentParentsWithRepliesForIssue, arg.ParentIds, arg.IssueID, arg.WorkspaceID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []pgtype.UUID{}
+	for rows.Next() {
+		var parent_id pgtype.UUID
+		if err := rows.Scan(&parent_id); err != nil {
+			return nil, err
+		}
+		items = append(items, parent_id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listCommentThreadHistory = `-- name: ListCommentThreadHistory :many
 WITH RECURSIVE thread_history AS (
   SELECT root.id, root.issue_id, root.author_type, root.author_id, root.content, root.type, root.created_at, root.updated_at, root.parent_id, root.workspace_id, root.resolved_at, root.resolved_by_type, root.resolved_by_id, root.source_task_id, root.quick_action_id, root.via_plugin_id, root.revision, root.recovery_settled_at, root.deleted_at, root.suppressed_agent_ids, root.pinned_at, root.pinned_by_type, root.pinned_by_id, root.actor_source, root.actor_source_label
@@ -1693,8 +1728,12 @@ selected_roots AS (
     FROM issue_comments ic
     WHERE ic.in_workspace
       AND ic.parent_id IS NULL
+      AND (
+          $3::boolean = FALSE
+          OR (ic.created_at, ic.id) < ($4::timestamptz, $5::uuid)
+      )
     ORDER BY ic.created_at DESC, ic.id DESC
-    LIMIT $3
+    LIMIT $6
 ),
 membership(id, root_id, comment_created_at, resolved_at) AS (
     SELECT sr.id, sr.id AS root_id, sr.created_at, sr.resolved_at
@@ -1738,9 +1777,12 @@ ORDER BY c.created_at ASC, c.id ASC
 `
 
 type ListRootCommentsForIssueParams struct {
-	WorkspaceID pgtype.UUID `json:"workspace_id"`
-	IssueID     pgtype.UUID `json:"issue_id"`
-	RowLimit    int32       `json:"row_limit"`
+	WorkspaceID pgtype.UUID        `json:"workspace_id"`
+	IssueID     pgtype.UUID        `json:"issue_id"`
+	HasCursor   bool               `json:"has_cursor"`
+	BeforeAt    pgtype.Timestamptz `json:"before_at"`
+	BeforeID    pgtype.UUID        `json:"before_id"`
+	RowLimit    int32              `json:"row_limit"`
 }
 
 type ListRootCommentsForIssueRow struct {
@@ -1779,7 +1821,8 @@ type ListRootCommentsForIssueRow struct {
 // discussion but also triage which thread to drill into (biggest / most
 // recently active) before fetching any specific reply thread.
 //
-// `selected_roots` takes the newest @row_limit roots. The final SELECT restores
+// `selected_roots` takes the newest @row_limit roots before the optional cursor.
+// Leave newer descendants in the walk for full-thread stats. The final SELECT restores
 // chronological order, so the defensive cap drops the oldest roots without
 // changing the wire order. The recursive `membership` walk only expands those
 // selected threads rather than every thread in the issue, and labels every
@@ -1797,7 +1840,14 @@ type ListRootCommentsForIssueRow struct {
 // planner assume almost no rows survive, which turns the walk into a nested
 // loop that rescans the work table once per comment at every depth.
 func (q *Queries) ListRootCommentsForIssue(ctx context.Context, arg ListRootCommentsForIssueParams) ([]ListRootCommentsForIssueRow, error) {
-	rows, err := q.db.Query(ctx, listRootCommentsForIssue, arg.WorkspaceID, arg.IssueID, arg.RowLimit)
+	rows, err := q.db.Query(ctx, listRootCommentsForIssue,
+		arg.WorkspaceID,
+		arg.IssueID,
+		arg.HasCursor,
+		arg.BeforeAt,
+		arg.BeforeID,
+		arg.RowLimit,
+	)
 	if err != nil {
 		return nil, err
 	}

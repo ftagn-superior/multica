@@ -69,7 +69,7 @@ jobs:
       - name: Test thread reads, issue edits, agent triggers, retries and attachments
         run: |
           ../scripts/go-test-with-agent-cli-guard.sh -- go test -count=1 \
-            -run '^Test(PublicMCP|ListComments_|UpdateIssueDescription|UpdateIssueSuppressRun|PreviewCommentTriggers_.*Suppress|CreateCommentIdempotencyKey|EditDoc|UploadFileForeignWorkspace|GetAttachmentByID)' \
+            -run '^Test(PublicMCP|ListComments_|ListRootCommentsQueries_|UpdateIssueDescription|UpdateIssueSuppressRun|PreviewCommentTriggers_.*Suppress|CreateCommentIdempotencyKey|EditDoc|UploadFileForeignWorkspace|GetAttachmentByID)' \
             ./internal/handler
 
   image:

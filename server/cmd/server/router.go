@@ -3262,6 +3262,7 @@ func newPublicMCPBackendRouter(h *handler.Handler, queries *db.Queries) http.Han
 				r.Put("/", h.UpdateIssue)
 				r.Post("/description/edits", h.EditIssueDescription)
 				r.Get("/comments", h.ListComments)
+				r.Get("/comments/{comment_id}", h.GetIssueCommentText)
 				r.Get("/pinned-comments", h.ListPinnedComments)
 				r.Post("/comments", h.CreateComment)
 			})

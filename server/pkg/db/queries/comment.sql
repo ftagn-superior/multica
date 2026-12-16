@@ -49,6 +49,14 @@ WHERE id = ANY(@ids::uuid[])
   AND workspace_id = @workspace_id
   AND deleted_at IS NULL;
 
+-- name: ListCommentParentsWithRepliesForIssue :many
+-- A reply can be on another page. Only children in the same issue and
+-- workspace make a recovery comment visible.
+SELECT DISTINCT parent_id FROM comment
+WHERE parent_id = ANY(@parent_ids::uuid[])
+  AND issue_id = @issue_id
+  AND workspace_id = @workspace_id;
+
 -- name: ListChildCommentsForParents :many
 -- Fetch one descendant level for a bounded set of parent comments. Each parent
 -- maps back to its thread root in the Go breadth-first walk, avoiding one query
@@ -83,7 +91,8 @@ LIMIT $4;
 -- discussion but also triage which thread to drill into (biggest / most
 -- recently active) before fetching any specific reply thread.
 --
--- `selected_roots` takes the newest @row_limit roots. The final SELECT restores
+-- `selected_roots` takes the newest @row_limit roots before the optional cursor.
+-- Leave newer descendants in the walk for full-thread stats. The final SELECT restores
 -- chronological order, so the defensive cap drops the oldest roots without
 -- changing the wire order. The recursive `membership` walk only expands those
 -- selected threads rather than every thread in the issue, and labels every
@@ -111,6 +120,10 @@ selected_roots AS (
     FROM issue_comments ic
     WHERE ic.in_workspace
       AND ic.parent_id IS NULL
+      AND (
+          @has_cursor::boolean = FALSE
+          OR (ic.created_at, ic.id) < (@before_at::timestamptz, @before_id::uuid)
+      )
     ORDER BY ic.created_at DESC, ic.id DESC
     LIMIT @row_limit
 ),
