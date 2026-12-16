@@ -13,6 +13,9 @@ concurrency:
   group: mcp-backend-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  IMAGE: ghcr.io/${{ github.repository_owner }}/multica-backend
+
 jobs:
   test:
     name: Public MCP tests
@@ -77,6 +80,8 @@ jobs:
     needs: test
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    outputs:
+      image_id: ${{ steps.verify.outputs.image_id }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -93,6 +98,9 @@ jobs:
           file: Dockerfile
           platforms: linux/amd64
           tags: multica-backend:mcp-${{ github.sha }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
           build-args: |
             VERSION=mcp-${{ github.sha }}
             COMMIT=${{ github.sha }}
@@ -101,10 +109,12 @@ jobs:
           outputs: type=docker,dest=${{ runner.temp }}/multica-backend.tar
 
       - name: Verify image archive
+        id: verify
         run: |
           docker load --input "$RUNNER_TEMP/multica-backend.tar"
           tag="multica-backend:mcp-$GITHUB_SHA"
           image_id=$(docker image inspect --format '{{.Id}}' "$tag")
+          echo "image_id=$image_id" >> "$GITHUB_OUTPUT"
           printf 'Image `%s` (linux/amd64)\n\nImage ID `%s`\n' "$tag" "$image_id" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload image for docker load
@@ -114,3 +124,65 @@ jobs:
           path: ${{ runner.temp }}/multica-backend.tar
           if-no-files-found: error
           retention-days: 3
+
+  publish:
+    name: Publish verified backend to GHCR
+    needs: image
+    if: github.repository == 'ftagn-superior/multica' && startsWith(github.ref, 'refs/heads/mcp/') && !github.event.deleted
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      packages: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: multica-backend-mcp-${{ github.sha }}-linux-amd64
+          path: ${{ runner.temp }}
+
+      - name: Tag the tested image
+        env:
+          IMAGE_ID: ${{ needs.image.outputs.image_id }}
+        run: |
+          docker load --input "$RUNNER_TEMP/multica-backend.tar"
+          docker tag "$IMAGE_ID" "$IMAGE:mcp-$GITHUB_SHA"
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push commit tag
+        run: docker push "$IMAGE:mcp-$GITHUB_SHA"
+
+  verify-pull:
+    name: Verify GHCR pull on a clean runner
+    needs: [image, publish]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      packages: read
+    steps:
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Resolve the tag and verify the image by digest
+        shell: bash
+        env:
+          IMAGE_ID: ${{ needs.image.outputs.image_id }}
+        run: |
+          tag="$IMAGE:mcp-$GITHUB_SHA"
+          digest=$(docker buildx imagetools inspect "$tag" --format '{{json .Manifest}}' | jq -er '.digest')
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          ref="$IMAGE@$digest"
+          docker pull --platform linux/amd64 "$ref"
+          actual=$(docker image inspect --format '{{.Id}} {{.Os}}/{{.Architecture}}' "$ref")
+          if [[ "$actual" != "$IMAGE_ID linux/amd64" ]]; then
+            echo "::error::Expected $IMAGE_ID linux/amd64, pulled $actual"
+            exit 1
+          fi
+          printf '### Verified backend (linux/amd64)\n\nTag `%s`\n\nPull by digest `%s`\n' \
+            "$tag" "$ref" >> "$GITHUB_STEP_SUMMARY"
