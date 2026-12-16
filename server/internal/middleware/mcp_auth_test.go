@@ -11,6 +11,17 @@ import (
 	"github.com/multica-ai/multica/server/internal/auth"
 )
 
+func TestMCPGuestCommentTextRoute(t *testing.T) {
+	const path = "/api/issues/ABC-1/comments/"
+	if !GuestMayRequest(httptest.NewRequest(http.MethodGet, path+"comment-id/text", nil)) {
+		t.Fatal("expected guest access to comment text subject to project visibility")
+	}
+	if GuestMayRequest(httptest.NewRequest(http.MethodGet, path+"idempotent", nil)) ||
+		GuestMayRequest(httptest.NewRequest(http.MethodPost, path+"comment-id/text", nil)) {
+		t.Fatal("guest text reads must not grant other comment operations")
+	}
+}
+
 func TestAuth_RejectsMCPScopedPATOnRESTAPI(t *testing.T) {
 	rawToken := "mul_mcp_only_token_123456"
 	hash := auth.HashToken(rawToken)

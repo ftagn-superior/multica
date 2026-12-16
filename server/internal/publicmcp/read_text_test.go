@@ -31,7 +31,7 @@ func TestReadTextRoundTrip(t *testing.T) {
 		},
 		{
 			"long comment", map[string]any{"issue": "ACM-42", "comment_id": commentID},
-			"/api/issues/ACM-42/comments/" + commentID, strings.Repeat("🌍", 50<<10), 3, 32 << 10,
+			"/api/issues/ACM-42/comments/" + commentID + "/text", strings.Repeat("🌍", 50<<10), 3, 32 << 10,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

@@ -47,7 +47,7 @@ func (s *Service) handleReadText(ctx context.Context, cc *callContext, ws worksp
 	if docID != "" {
 		path = "/api/docs/" + url.PathEscape(docID)
 	} else if commentID != "" {
-		path += "/comments/" + url.PathEscape(commentID)
+		path += "/comments/" + url.PathEscape(commentID) + "/text"
 	}
 	var item struct {
 		Content             string `json:"content"`

@@ -55,7 +55,7 @@ func TestThreadPageRoundTrip(t *testing.T) {
 				if r.Method != http.MethodGet || r.Header.Get("X-Workspace-ID") != "ws-1" {
 					t.Fatalf("unexpected request %s %s", r.Method, r.URL)
 				}
-				if id, ok := strings.CutPrefix(r.URL.Path, path+"/"); ok && bodies[id] != "" {
+				if id, ok := strings.CutPrefix(strings.TrimSuffix(r.URL.Path, "/text"), path+"/"); ok && bodies[id] != "" {
 					_ = json.NewEncoder(w).Encode(row(id))
 					return
 				}

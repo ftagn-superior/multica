@@ -15,7 +15,7 @@ import (
 func TestPublicMCPCommentText(t *testing.T) {
 	read := func(userID, issueRef, commentID string) *testutil.Response {
 		t.Helper()
-		req := newRequestAs(userID, http.MethodGet, "/api/issues/"+issueRef+"/comments/"+commentID, nil)
+		req := newRequestAs(userID, http.MethodGet, "/api/issues/"+issueRef+"/comments/"+commentID+"/text", nil)
 		return testutil.Call(t, testHandler.GetIssueCommentText, withURLParams(req, "id", issueRef, "comment_id", commentID))
 	}
 

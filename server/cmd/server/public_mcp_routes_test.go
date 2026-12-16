@@ -234,6 +234,26 @@ func TestPublicMCPEndToEndRoutesAndIsolation(t *testing.T) {
 
 	comment := addedComment["comment"].(map[string]any)
 	rootID := comment["id"].(string)
+	// A guest can finish reading a comment only in a project shared with them.
+	guest := fx.User(t, "MCP Guest", "mcp-guest-"+uuid.NewString()+"@example.test")
+	fx.Member(t, wsA, guest, "guest")
+	fx.InsertNoID(t, "project_member", dbfx.Cols{
+		"workspace_id": wsA, "project_id": publicProject, "user_id": guest,
+	}, "project_id = $1 AND user_id = $2", publicProject, guest)
+	guestToken := mintScopedPATDirect(t, guest, []string{auth.PATScopeMCPRead}, wsA)
+	status, visible, denied := callRead(guestToken, "read_text", map[string]any{"issue": issueIdent, "comment_id": rootID})
+	if status != http.StatusOK || denied || visible["text"] != comment["content"] {
+		t.Fatalf("guest could not read shared comment: %d %v", status, visible)
+	}
+	unshared := fx.Project(t, "Other public project")
+	unsharedIssue := fx.Issue(t, "Other public issue", dbfx.Cols{"project_id": unshared})
+	unsharedComment := fx.Comment(t, unsharedIssue, "Other comment")
+	status, hidden, denied := callRead(guestToken, "read_text", map[string]any{"issue": unsharedIssue, "comment_id": unsharedComment})
+	message, _ := hidden["error"].(string)
+	if status != http.StatusOK || !denied || !strings.Contains(message, "API error (404)") {
+		t.Fatalf("guest must not see an unshared comment: %d %v", status, hidden)
+	}
+
 	for _, tc := range []struct {
 		args   map[string]any
 		record map[string]any
