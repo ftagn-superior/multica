@@ -12,6 +12,7 @@ import (
 
 	"github.com/multica-ai/multica/server/internal/auth"
 	"github.com/multica-ai/multica/server/internal/middleware"
+	db "github.com/multica-ai/multica/server/pkg/db/generated"
 )
 
 func callTruncatedTool(t *testing.T, backend http.Handler, name, field string, args map[string]any) map[string]any {
@@ -90,6 +91,13 @@ func TestGetIssueOversizedThread(t *testing.T) {
 				if root["id"] != rootID || content == "" || !strings.HasPrefix(tc.root, content) {
 					t.Fatal("expected the original root ID and a non-empty prefix of its content")
 				}
+				if tc.reply != "" {
+					last, _ := rows[len(rows)-1].(map[string]any)
+					body := stringVal(last["content"])
+					if last["id"] != comments[limit]["id"] || body == "" || !strings.HasPrefix(tc.reply, body) {
+						t.Fatal("the chronological tail must include the latest reply")
+					}
+				}
 			})
 		}
 	}
@@ -117,4 +125,142 @@ func TestCreateDocOversizedResultPreservesWrite(t *testing.T) {
 	if writes != 1 {
 		t.Fatalf("document writes = %d, want 1", writes)
 	}
+}
+
+func TestToolResultBudgetBoundary(t *testing.T) {
+	const prefix = `{"doc":{"content":"Ж🌍<>&\"\\\n\t\u0001`
+	const suffix = `","id":"doc-1"}}`
+	for _, size := range []int{59_999, 60_000, 60_001} {
+		t.Run(strconv.Itoa(size), func(t *testing.T) {
+			padding := strings.Repeat("x", size-len(prefix)-len(suffix))
+			content := "Ж🌍<>&\"\\\n\t\x01" + padding
+			doc := map[string]any{"id": "doc-1", "content": content}
+			text, truncated, err := encodeToolResult(toolGetDoc, map[string]any{"doc": doc})
+			if err != nil || len(text) > 60_000 || !json.Valid([]byte(text)) {
+				t.Fatalf("invalid result of %d bytes: %v", len(text), err)
+			}
+			if truncated != (size > 60_000) {
+				t.Fatalf("truncated = %v for %d bytes", truncated, size)
+			}
+			if !truncated && text != prefix+padding+suffix {
+				t.Fatal("an in-budget result changed encoding")
+			}
+			if doc["content"] != content {
+				t.Fatal("encoding mutated the original document")
+			}
+		})
+	}
+}
+
+func TestListIssuesBudgetContinuesAfterReturnedItems(t *testing.T) {
+	var items []map[string]any
+	for i := range 50 {
+		items = append(items, map[string]any{"id": strconv.Itoa(i), "title": strings.Repeat("界", 500)})
+	}
+	text, truncated, err := encodeToolResult(toolListIssues, map[string]any{
+		"offset": 5, "limit": 50, "total": 70, "issues": items,
+	})
+	if err != nil || !truncated || len(text) > 60_000 {
+		t.Fatalf("expected a bounded page, got %d bytes: %v", len(text), err)
+	}
+	var page struct {
+		Issues       []map[string]any
+		Continuation string
+	}
+	if err := json.Unmarshal([]byte(text), &page); err != nil {
+		t.Fatal(err)
+	}
+	n := len(page.Issues)
+	if n == 0 || n >= len(items) || page.Issues[n-1]["id"] != items[n-1]["id"] ||
+		!strings.Contains(page.Continuation, fmt.Sprintf("offset=%d.", 5+n)) {
+		t.Fatalf("unexpected continuation for %d issues: %q", n, page.Continuation)
+	}
+}
+
+func TestThreadBudgetKeepsRootAndNewestReplies(t *testing.T) {
+	rows := []map[string]any{{"id": "root", "content": "Question"}}
+	for i := range 50 {
+		rows = append(rows, map[string]any{"id": strconv.Itoa(i), "content": strings.Repeat("x", 1500)})
+	}
+	text, truncated, err := encodeToolResult(toolGetIssue, map[string]any{
+		"thread_id": "root", "comments": rows,
+	})
+	if err != nil || !truncated || len(text) > 60_000 {
+		t.Fatalf("expected a bounded thread, got %d bytes: %v", len(text), err)
+	}
+	var result struct{ Comments []struct{ ID string } }
+	if err := json.Unmarshal([]byte(text), &result); err != nil {
+		t.Fatal(err)
+	}
+	n := len(result.Comments)
+	if n < 2 || n >= len(rows) || result.Comments[0].ID != "root" {
+		t.Fatalf("expected root and a shorter reply list, got %d rows", n)
+	}
+	for i := 1; i < n; i++ {
+		if result.Comments[i].ID != rows[len(rows)-n+i]["id"] {
+			t.Fatalf("wrong reply at position %d", i)
+		}
+	}
+}
+
+func TestWriteBudgetKeepsReceiptWhenAttachmentsDoNotFit(t *testing.T) {
+	comment := map[string]any{
+		"id": "c1", "issue_id": "i1", "revision": 1, "issue_revision": 9,
+		"attachments": []any{map[string]any{"url": strings.Repeat("x", 75_000)}},
+	}
+	text, truncated, err := encodeToolResult(toolAddComment, map[string]any{"comment": comment})
+	if err != nil || !truncated || len(text) > 60_000 {
+		t.Fatalf("expected a bounded receipt, got %d bytes: %v", len(text), err)
+	}
+	var result struct{ Comment map[string]any }
+	if err := json.Unmarshal([]byte(text), &result); err != nil {
+		t.Fatal(err)
+	}
+	if result.Comment["id"] != "c1" || result.Comment["issue_id"] != "i1" ||
+		result.Comment["revision"] != float64(1) || result.Comment["issue_revision"] != float64(9) {
+		t.Fatal("lost comment identity or revisions")
+	}
+}
+
+func TestToolResultTooLargeLoggedAsError(t *testing.T) {
+	var calls []recordedCall
+	base := newFakeBackend(t, &calls)
+	backend := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/docs" {
+			_ = json.NewEncoder(w).Encode(map[string]any{"opaque": strings.Repeat("x", 80_000)})
+			return
+		}
+		base.ServeHTTP(w, r)
+	})
+	var logs []db.InsertMCPCallLogParams
+	svc := New(Config{Backend: backend, OnCallLogged: func(p db.InsertMCPCallLogParams) {
+		logs = append(logs, p)
+	}})
+	pat := middleware.PATAuth{UserID: "user-1", Scopes: []string{auth.PATScopeMCPRead}}
+	rec := postMCP(t, svc, "/w/acme/mcp", pat, map[string]any{
+		"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+		"params": map[string]any{"name": toolListDocs},
+	})
+	payload, isErr := decodeToolPayload(t, rec)
+	text := stringVal(payload["error"])
+	var failure struct{ Code string }
+	if !isErr || len(text) > 60_000 || json.Unmarshal([]byte(text), &failure) != nil || failure.Code != "result_too_large" {
+		t.Fatal("expected a structured result_too_large error")
+	}
+	if len(logs) != 1 || logs[0].Status != "error" || logs[0].ErrorMessage != failure.Code {
+		t.Fatal("expected one failed call in the audit log")
+	}
+}
+
+func FuzzToolResultBudget(f *testing.F) {
+	f.Add("short")
+	f.Add(strings.Repeat("🌍", 50<<10))
+	f.Add(strings.Repeat("\x00\n\\\"<>&Ж", 5000))
+	f.Fuzz(func(t *testing.T, body string) {
+		payload := map[string]any{"issue": map[string]any{"id": "i", "description": body}}
+		text, _, err := encodeToolResult(toolGetIssue, payload)
+		if err != nil || len(text) > 60_000 || !utf8.ValidString(text) || !json.Valid([]byte(text)) {
+			t.Fatalf("invalid result of %d bytes: %v", len(text), err)
+		}
+	})
 }
