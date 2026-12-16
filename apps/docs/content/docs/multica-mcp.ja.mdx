@@ -90,15 +90,22 @@ CI やスクリプトなどブラウザ認可が使えない環境では、**設
 
 ## ツールと読み取り専用 MCP Resources
 
-### 13 個の厳選ツール
+### 16 個の厳選ツール
 
-読み取りツール（`mcp:read`）：`list_workspaces`、`search`、`get_project_context`、`list_issues`、`get_issue`、`list_docs`、`get_doc`、`list_agents_and_squads`。
+読み取りツール（`mcp:read`）：`list_workspaces`、`search`、`get_project_context`、`list_issues`、`get_issue`、`list_threads`、`get_thread`、`read_text`、`list_docs`、`get_doc`、`list_agents_and_squads`。
 
 書き込みツール（`mcp:write`）：`create_issue`、`update_issue`、`add_comment`、`create_doc`、`edit_doc`。
 
 すべての呼び出しでワークスペース権限、非公開プロジェクト・ドキュメントの ACL、マシン認証ガードが適用されます。読み取り専用権限では書き込みツールは一覧から除外され、呼び出しも拒否されます。
 
 `content[0].text` に入る JSON の上限は 60,000 バイトです。`truncated` が `true` の場合、`truncated_fields` に該当する最上位フィールドが列挙されます。`continuation` には、Multica でタスクを開くなど、続きを読む方法が示されます。読み取り時に上限内で有用なデータを返せない場合、ツールは `isError` を `true` に設定し、エラーコード `result_too_large` を返します。結果が一部省略されていても、成功した書き込みは繰り返さないでください。
+
+### フィールドの選択と大きな結果の読み取り
+
+- タスクのキーとステータスを取得するには、`get_issue` に `fields=["identifier","status"]` を指定します。`thread_id` を指定せずにフィールドを選ぶと、既定ではコメントが省略されます。コメントを含めるには `include_comments=true` を指定します。`include_pinned=false` で固定コメントを、`include_description=false` で説明を個別に除外できます。
+- `list_threads(issue)` は各スレッドの要約を `threads` に返します。`get_thread(issue, thread_id)` は各ページに `replies` を、最初のページにのみ `root` を返します。どちらも新しい順で、`limit` は 1～50 件（既定値 20 件）です。他の引数を変えずに `next_cursor` を次の `cursor` に指定し、`next_cursor` が返らなくなるまで繰り返します。
+- `read_text` でドキュメントを読むには `doc_id`、タスクの説明には `issue`、コメントには `issue` と `comment_id` を指定します。`content_truncated=true` のコメントは先頭から読み直してください。
+- `offset=0` から開始します。オフセットと `max_bytes` の単位は UTF-8 のバイト数です。`max_bytes` は 4～60,000（既定値 32,768）です。受け取った順に `text` を連結します。同じ対象に対して `next_offset` を次の `offset` に指定し、返された `revision` も渡します。`next_offset` がなければ完了です。`revision_conflict` が発生したら、取得済みの断片を破棄して先頭から読み直してください。
 
 ### 読み取り専用 MCP Resources
 

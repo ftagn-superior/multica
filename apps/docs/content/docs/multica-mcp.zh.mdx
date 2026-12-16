@@ -90,9 +90,9 @@ multica mcp --workspace <workspace-slug>
 
 ## 工具集与只读 MCP Resources
 
-### 13 个精选工具
+### 16 个精选工具
 
-只读工具（`mcp:read`）：`list_workspaces`、`search`、`get_project_context`、`list_issues`、`get_issue`、`list_docs`、`get_doc`、`list_agents_and_squads`。
+只读工具（`mcp:read`）：`list_workspaces`、`search`、`get_project_context`、`list_issues`、`get_issue`、`list_threads`、`get_thread`、`read_text`、`list_docs`、`get_doc`、`list_agents_and_squads`。
 
 写入工具（`mcp:write`）：`create_issue`、`update_issue`、`add_comment`、`create_doc`、`edit_doc`。
 
@@ -100,12 +100,19 @@ multica mcp --workspace <workspace-slug>
 
 `content[0].text` 中的 JSON 最多为 60,000 字节。若 `truncated` 为 `true`，`truncated_fields` 会列出受影响的顶层字段，`continuation` 会说明如何查看剩余内容，例如在 Multica 中打开任务。如果读取时无法在此限制内返回有用的数据，工具会将 `isError` 设为 `true` 并返回错误码 `result_too_large`。写入成功后，即使结果不完整，也不要重复写入。
 
+### 选择字段和分段读取
+
+- 要查询任务编号和状态，调用 `get_issue` 时传入 `fields=["identifier","status"]`。指定字段且不传 `thread_id` 时，默认不返回评论，设置 `include_comments=true` 即可包含评论。可用 `include_pinned=false` 排除置顶评论，用 `include_description=false` 排除描述。
+- `list_threads(issue)` 在 `threads` 中返回讨论摘要。`get_thread(issue, thread_id)` 在每页返回 `replies`，仅在首页返回 `root`。两个工具都按从新到旧的顺序返回结果。`limit` 可设为 1 到 50，默认为 20。将 `next_cursor` 作为下一次请求的 `cursor`，其余参数保持不变，直到响应中不再包含 `next_cursor`。
+- 调用 `read_text` 时，传入 `doc_id` 读取文档，传入 `issue` 读取任务描述，同时传入 `issue` 和 `comment_id` 读取评论。如果评论标有 `content_truncated=true`，请从头读取。
+- 从 `offset=0` 开始。偏移量和 `max_bytes` 都按 UTF-8 字节计算。`max_bytes` 可设为 4 到 60,000，默认为 32,768。按顺序拼接各段 `text`。继续读取同一项时，将 `next_offset` 作为 `offset`，同时传入返回的 `revision`，直到响应中不再包含 `next_offset`。遇到 `revision_conflict` 时，丢弃已读取的内容，从头开始。
+
 ### 只读 MCP Resources
 
 支持 `@` 引用或资源浏览的客户端可通过 `resources/templates/list`、`resources/list`（返回最近活跃的 20 条资源）与 `resources/read` 以 Markdown 格式直接读取：
 
 - `multica://w/{slug}/issues/{identifier}` — 任务元信息、正文描述、置顶评论与近期讨论摘要
-- `multica://w/{slug}/docs/{id}` — 文档元信息与完整 Markdown 内容
+- `multica://w/{slug}/docs/{id}` — 文档元信息与 Markdown 内容
 - `multica://w/{slug}/projects/{id}` — 项目概览、关联文档与活跃任务列表
 
 ## 已连接的客户端与调用记录审计

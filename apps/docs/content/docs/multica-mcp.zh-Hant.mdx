@@ -90,9 +90,9 @@ multica mcp --workspace <workspace-slug>
 
 ## 工具集與唯讀 MCP Resources
 
-### 13 個精選工具
+### 16 個精選工具
 
-唯讀工具（`mcp:read`）：`list_workspaces`、`search`、`get_project_context`、`list_issues`、`get_issue`、`list_docs`、`get_doc`、`list_agents_and_squads`。
+唯讀工具（`mcp:read`）：`list_workspaces`、`search`、`get_project_context`、`list_issues`、`get_issue`、`list_threads`、`get_thread`、`read_text`、`list_docs`、`get_doc`、`list_agents_and_squads`。
 
 寫入工具（`mcp:write`）：`create_issue`、`update_issue`、`add_comment`、`create_doc`、`edit_doc`。
 
@@ -100,12 +100,19 @@ multica mcp --workspace <workspace-slug>
 
 `content[0].text` 中的 JSON 上限為 60,000 位元組。若 `truncated` 為 `true`，`truncated_fields` 會列出受影響的頂層欄位，`continuation` 會說明如何查看其餘內容，例如在 Multica 中開啟任務。如果讀取時無法在此限制內傳回有用的資料，工具會將 `isError` 設為 `true` 並傳回錯誤碼 `result_too_large`。寫入成功後，即使結果不完整，也請勿重複寫入。
 
+### 選擇欄位與分段讀取
+
+- 要查詢任務編號和狀態，呼叫 `get_issue` 時傳入 `fields=["identifier","status"]`。指定欄位且未傳入 `thread_id` 時，預設不傳回留言，設定 `include_comments=true` 即可包含留言。可用 `include_pinned=false` 排除置頂留言，用 `include_description=false` 排除描述。
+- `list_threads(issue)` 在 `threads` 中傳回討論摘要。`get_thread(issue, thread_id)` 每頁都會傳回 `replies`，只有第一頁會傳回 `root`。兩個工具都會依時間由新到舊排列結果。`limit` 可設為 1 到 50，預設為 20。將 `next_cursor` 作為下次請求的 `cursor`，其餘參數保持不變，直到回應中不再包含 `next_cursor`。
+- 呼叫 `read_text` 時，傳入 `doc_id` 讀取文件，傳入 `issue` 讀取任務描述，同時傳入 `issue` 和 `comment_id` 讀取留言。如果留言標示為 `content_truncated=true`，請從頭讀取。
+- 從 `offset=0` 開始。位移量和 `max_bytes` 都以 UTF-8 位元組計算。`max_bytes` 可設為 4 到 60,000，預設為 32,768。依序串接每段 `text`。繼續讀取同一項目時，將 `next_offset` 作為 `offset`，並傳入收到的 `revision`，直到回應中不再包含 `next_offset`。遇到 `revision_conflict` 時，請捨棄已讀取的內容，再從頭開始。
+
 ### 唯讀 MCP Resources
 
 支援 `@` 引用或資源瀏覽的用戶端可透過 `resources/templates/list`、`resources/list`（最近活躍的 20 筆資源）與 `resources/read` 讀取 Markdown 內容：
 
 - `multica://w/{slug}/issues/{identifier}` — 任務中繼資料、描述、置頂留言與近期討論摘要
-- `multica://w/{slug}/docs/{id}` — 文件中繼資料與完整 Markdown 內容
+- `multica://w/{slug}/docs/{id}` — 文件中繼資料與 Markdown 內容
 - `multica://w/{slug}/projects/{id}` — 專案概覽、關聯文件與進行中任務
 
 ## 已連線的用戶端與呼叫日誌

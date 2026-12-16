@@ -90,9 +90,9 @@ Tokens MCP estáticos são exibidos apenas uma vez. Nunca os envie para reposit�
 
 ## Ferramentas e MCP Resources somente leitura
 
-### 13 ferramentas selecionadas
+### 16 ferramentas selecionadas
 
-Ferramentas de leitura (`mcp:read`): `list_workspaces`, `search`, `get_project_context`, `list_issues`, `get_issue`, `list_docs`, `get_doc`, `list_agents_and_squads`.
+Ferramentas de leitura (`mcp:read`): `list_workspaces`, `search`, `get_project_context`, `list_issues`, `get_issue`, `list_threads`, `get_thread`, `read_text`, `list_docs`, `get_doc`, `list_agents_and_squads`.
 
 Ferramentas de escrita (`mcp:write`): `create_issue`, `update_issue`, `add_comment`, `create_doc`, `edit_doc`.
 
@@ -100,12 +100,19 @@ Todas as chamadas respeitam sua associação ao workspace, ACLs de projetos e do
 
 O JSON em `content[0].text` tem um limite de 60.000 bytes. Quando `truncated` é `true`, `truncated_fields` lista os campos de primeiro nível afetados e `continuation` explica como ler o restante, por exemplo, abrindo a tarefa no Multica. Se uma leitura não puder retornar dados úteis dentro desse limite, a ferramenta define `isError` como `true` e retorna o código `result_too_large`. Não repita uma operação de escrita bem-sucedida só porque o resultado veio incompleto.
 
+### Selecionar campos e ler resultados grandes
+
+- Para consultar a chave e o status de uma tarefa, chame `get_issue` com `fields=["identifier","status"]`. Ao selecionar campos sem `thread_id`, a ferramenta omite os comentários por padrão. Use `include_comments=true` para incluí-los. Use `include_pinned=false` para excluir os comentários fixados ou `include_description=false` para excluir a descrição.
+- `list_threads(issue)` retorna os resumos em `threads`. `get_thread(issue, thread_id)` retorna `replies` em cada página e `root` apenas na primeira. As duas ferramentas mostram os itens mais recentes primeiro. Defina `limit` entre 1 e 50 (padrão 20). Passe `next_cursor` como `cursor` sem alterar os demais argumentos até que a resposta não inclua mais `next_cursor`.
+- Use `read_text` com `doc_id` para um documento, `issue` para a descrição de uma tarefa ou `issue` e `comment_id` para um comentário. Se o comentário indicar `content_truncated=true`, leia-o desde o início.
+- Comece em `offset=0`. As posições e o valor de `max_bytes` são medidos em bytes UTF-8. O valor de `max_bytes` vai de 4 a 60.000 (padrão 32.768). Concatene os trechos de `text` na ordem recebida. Para o mesmo item, passe `next_offset` como `offset` junto com a `revision` recebida até que a resposta omita `next_offset`. Em caso de `revision_conflict`, descarte os trechos e recomece.
+
 ### MCP Resources somente leitura
 
 Clientes com suporte a menções `@` ou listagem de recursos podem ler entidades do Multica diretamente em Markdown via `resources/templates/list`, `resources/list` (20 itens ativos recentes) e `resources/read`:
 
 - `multica://w/{slug}/issues/{identifier}` — metadados da issue, descrição, comentários fixados e resumos recentes
-- `multica://w/{slug}/docs/{id}` — metadados e conteúdo Markdown completo do documento
+- `multica://w/{slug}/docs/{id}` — metadados e conteúdo Markdown do documento
 - `multica://w/{slug}/projects/{id}` — visão geral do projeto, documentos vinculados e issues ativas
 
 ## Clientes conectados e logs

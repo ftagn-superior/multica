@@ -90,9 +90,9 @@ CI, 스크립트 또는 브라우저 OAuth를 지원하지 않는 클라이언�
 
 ## 도구 및 읽기 전용 MCP Resources
 
-### 13개의 선별된 도구
+### 16개의 선별된 도구
 
-읽기 도구(`mcp:read`): `list_workspaces`, `search`, `get_project_context`, `list_issues`, `get_issue`, `list_docs`, `get_doc`, `list_agents_and_squads`.
+읽기 도구(`mcp:read`): `list_workspaces`, `search`, `get_project_context`, `list_issues`, `get_issue`, `list_threads`, `get_thread`, `read_text`, `list_docs`, `get_doc`, `list_agents_and_squads`.
 
 쓰기 도구(`mcp:write`): `create_issue`, `update_issue`, `add_comment`, `create_doc`, `edit_doc`.
 
@@ -100,12 +100,19 @@ CI, 스크립트 또는 브라우저 OAuth를 지원하지 않는 클라이언�
 
 `content[0].text`에 담기는 JSON의 크기는 최대 60,000바이트입니다. `truncated`가 `true`이면 `truncated_fields`에 일부 내용이 생략된 최상위 필드 목록이 표시됩니다. `continuation`은 Multica에서 태스크를 여는 등 나머지 내용을 읽는 방법을 안내합니다. 읽기 요청 시 이 제한 안에서 유용한 데이터를 반환할 수 없으면 도구는 `isError`를 `true`로 설정하고 `result_too_large` 코드를 반환합니다. 결과가 일부 생략되었다는 이유로 이미 성공한 쓰기 작업을 반복하지 마세요.
 
+### 필드 선택과 대용량 결과 읽기
+
+- 태스크의 키와 상태를 조회하려면 `get_issue`에 `fields=["identifier","status"]`를 지정하세요. `thread_id` 없이 필드를 선택하면 기본적으로 댓글이 생략됩니다. 댓글을 포함하려면 `include_comments=true`로 설정하세요. `include_pinned=false`로 고정 댓글을, `include_description=false`로 설명을 각각 제외할 수 있습니다.
+- `list_threads(issue)`는 스레드 요약을 `threads`에 반환합니다. `get_thread(issue, thread_id)`는 각 페이지에 `replies`를, 첫 페이지에만 `root`를 반환합니다. 두 도구 모두 최신순으로 표시하며, `limit`은 1–50개(기본값 20개)입니다. 다른 인수는 그대로 두고 `next_cursor`를 다음 요청의 `cursor`로 전달하세요. 응답에 `next_cursor`가 없으면 마지막 페이지입니다.
+- `read_text`로 문서를 읽으려면 `doc_id`, 태스크 설명을 읽으려면 `issue`, 댓글을 읽으려면 `issue`와 `comment_id`를 지정하세요. `content_truncated=true`인 댓글은 처음부터 읽으세요.
+- `offset=0`에서 시작하세요. 오프셋과 `max_bytes`의 단위는 UTF-8 바이트입니다. `max_bytes`의 범위는 4–60,000(기본값 32,768)입니다. 받은 순서대로 `text`를 이어 붙이세요. 같은 항목에 대해 `next_offset`을 다음 요청의 `offset`으로 지정하고 반환된 `revision`을 함께 전달하세요. `next_offset`이 없으면 완료됩니다. `revision_conflict`가 발생하면 받은 내용을 버리고 처음부터 다시 읽으세요.
+
 ### 읽기 전용 MCP Resources
 
 `@` 멘션이나 리소스 탐색을 지원하는 클라이언트는 `resources/templates/list`, `resources/list`(최근 활성 20건), `resources/read` 를 통해 Markdown으로 바로 읽을 수 있습니다.
 
 - `multica://w/{slug}/issues/{identifier}` — 이슈 메타데이터, 설명, 고정 댓글 및 최근 논의 요약
-- `multica://w/{slug}/docs/{id}` — 문서 메타데이터 및 전체 Markdown 내용
+- `multica://w/{slug}/docs/{id}` — 문서 메타데이터 및 Markdown 내용
 - `multica://w/{slug}/projects/{id}` — 프로젝트 개요, 연결된 문서 및 진행 중인 이슈
 
 ## 연결된 클라이언트 및 호출 로그
