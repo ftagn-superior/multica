@@ -1,0 +1,116 @@
+name: MCP backend
+
+# Give MCP branches a fast feedback loop before the full pull request CI.
+on:
+  push:
+    branches: ["mcp/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mcp-backend-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Public MCP tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: pgvector/pgvector:pg17
+        env:
+          POSTGRES_DB: multica
+          POSTGRES_USER: multica
+          POSTGRES_PASSWORD: multica
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U multica -d multica"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      DATABASE_URL: postgres://multica:multica@localhost:5432/multica?sslmode=disable
+    defaults:
+      run:
+        shell: bash
+        working-directory: server
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "~1.27.4"
+          cache-dependency-path: server/go.sum
+
+      - name: Test MCP tools, resources, OAuth and token isolation
+        run: |
+          ../scripts/go-test-with-agent-cli-guard.sh -- go test -count=1 ./internal/publicmcp ./internal/mcpoauth
+          ../scripts/go-test-with-agent-cli-guard.sh -- go test -count=1 -run MCP ./internal/middleware
+
+      - name: Migrate the test database
+        run: go run ./cmd/migrate up
+
+      - name: Test public MCP routes
+        run: |
+          ../scripts/go-test-with-agent-cli-guard.sh -- go test -count=1 -v -run '^TestPublicMCP' ./cmd/server |
+            tee "$RUNNER_TEMP/mcp-routes.log"
+          # cmd/server's TestMain exits successfully if it cannot reach Postgres.
+          if ! grep -q '^--- PASS: TestPublicMCP' "$RUNNER_TEMP/mcp-routes.log"; then
+            echo "::error::No public MCP route test passed. Check the test database and test selection."
+            exit 1
+          fi
+
+      - name: Test thread reads, issue edits, agent triggers, retries and attachments
+        run: |
+          ../scripts/go-test-with-agent-cli-guard.sh -- go test -count=1 \
+            -run '^Test(PublicMCP|ListComments_|UpdateIssueDescription|UpdateIssueSuppressRun|PreviewCommentTriggers_.*Suppress|CreateCommentIdempotencyKey|EditDoc|UploadFileForeignWorkspace|GetAttachmentByID)' \
+            ./internal/handler
+
+  image:
+    name: Build backend image
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build Linux amd64 image
+        uses: docker/build-push-action@v6
+        env:
+          DOCKER_BUILD_RECORD_UPLOAD: "false"
+        with:
+          context: .
+          file: Dockerfile
+          platforms: linux/amd64
+          tags: multica-backend:mcp-${{ github.sha }}
+          build-args: |
+            VERSION=mcp-${{ github.sha }}
+            COMMIT=${{ github.sha }}
+          cache-from: type=gha,scope=mcp-backend-amd64
+          cache-to: type=gha,mode=max,scope=mcp-backend-amd64
+          outputs: type=docker,dest=${{ runner.temp }}/multica-backend.tar
+
+      - name: Verify image archive
+        run: |
+          docker load --input "$RUNNER_TEMP/multica-backend.tar"
+          tag="multica-backend:mcp-$GITHUB_SHA"
+          image_id=$(docker image inspect --format '{{.Id}}' "$tag")
+          printf 'Image `%s` (linux/amd64)\n\nImage ID `%s`\n' "$tag" "$image_id" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload image for docker load
+        uses: actions/upload-artifact@v4
+        with:
+          name: multica-backend-mcp-${{ github.sha }}-linux-amd64
+          path: ${{ runner.temp }}/multica-backend.tar
+          if-no-files-found: error
+          retention-days: 3
