@@ -16,11 +16,11 @@ const maxPreviewRows = 256
 // Reduce the source data, never the serialized JSON. Keep the original result
 // for audit metadata and for callers that also render it as a resource.
 func encodeToolResult(name string, payload any) (string, bool, error) {
+	fields, ok := payload.(map[string]any)
 	text, err := encodeWithinBudget(payload)
 	if err != errResultTooLarge {
-		return text, false, err
+		return text, fields["truncated"] == true, err
 	}
-	fields, ok := payload.(map[string]any)
 	if !ok {
 		return "", false, errResultTooLarge
 	}
@@ -39,9 +39,12 @@ func encodeToolResult(name string, payload any) (string, bool, error) {
 		if len(changed) == 0 {
 			continue
 		}
+		// The backend may already have limited a different part of the result.
+		previous, _ := fields["truncated_fields"].([]string)
+		changed = append(changed, previous...)
 		slices.Sort(changed)
 		short["truncated"] = true
-		short["truncated_fields"] = changed
+		short["truncated_fields"] = slices.Compact(changed)
 		short["continuation"] = resultContinuation(name, short)
 		text, err = encodeWithinBudget(short)
 		if err != errResultTooLarge {
@@ -165,13 +168,10 @@ func compactRecord(row map[string]any, rows int) (map[string]any, bool) {
 func resultContinuation(name string, result map[string]any) string {
 	switch name {
 	case toolGetIssue:
-		if threads, _ := result["comment_threads"].([]map[string]any); len(threads) > 0 {
-			return "Use get_issue with a comment_threads ID as thread_id to expand a thread. Open the issue in Multica for the full discussion."
-		}
 		if _, ok := result["thread_id"]; ok {
-			return "Open the issue in Multica to read the full thread. Use get_issue with include_comments=false to read only the issue."
+			return "Start get_thread with issue and thread_id for all replies. Use read_text with issue for the description or add comment_id for a comment."
 		}
-		return "Open the issue in Multica using its identifier to read the full text."
+		return "Use list_threads with issue, then get_thread with the root ID as thread_id. Use read_text with issue for the description or add comment_id for a comment."
 	case toolListIssues:
 		items, _ := result["issues"].([]map[string]any)
 		next := intVal(result["offset"]) + len(items)
@@ -181,10 +181,14 @@ func resultContinuation(name string, result map[string]any) string {
 		return "Narrow the list_issues filters or open the issue list in Multica."
 	case toolSearch:
 		return "Narrow the search query or types, or open a matching item in Multica."
-	case toolGetDoc, toolCreateDoc, toolEditDoc:
-		return "Open the document in Multica using its URL or ID to read the full text."
-	case toolAddComment, toolCreateIssue, toolUpdateIssue:
-		return "The write succeeded. Open the issue in Multica to see the full result."
+	case toolGetDoc:
+		return "Call read_text with doc_id to read the full document."
+	case toolCreateDoc, toolEditDoc:
+		return "The write succeeded. Do not retry. Call read_text with doc_id to read the full document."
+	case toolAddComment:
+		return "The write succeeded. Do not retry. Call read_text with issue and comment_id to read the full comment."
+	case toolCreateIssue, toolUpdateIssue:
+		return "The write succeeded. Do not retry. Call read_text with issue to read the full description."
 	case toolGetProjectContext:
 		return "Open the project in Multica for the full context or use list_issues with project_id."
 	default:

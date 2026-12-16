@@ -396,7 +396,10 @@ func (s *Service) executeTool(ctx context.Context, cc *callContext, name string,
 }
 
 func toolError(msg string) map[string]any {
-	if msg == errResultTooLarge.Error() || len(msg) > maxToolResultBytes {
+	switch {
+	case msg == errTextRevisionConflict.Error():
+		msg = `{"code":"revision_conflict","error":"The text changed. Restart read_text at offset 0 without a revision."}`
+	case msg == errResultTooLarge.Error() || len(msg) > maxToolResultBytes:
 		msg = `{"code":"result_too_large","error":"The result exceeds the MCP text budget. Request less data or open the item in Multica."}`
 	}
 	result := toolTextResult(msg)

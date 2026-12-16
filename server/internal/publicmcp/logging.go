@@ -175,6 +175,26 @@ func extractCallMetadata(toolName string, args map[string]any, payload any) call
 	resMap, _ := payload.(map[string]any)
 
 	switch toolName {
+	case toolReadText, toolListThreads, toolGetThread:
+		// Keep text chunks and discussion previews out of the audit summary.
+		ref := strings.TrimSpace(stringArg(args, "issue"))
+		if toolName == toolReadText && ref == "" {
+			meta.TargetType = "doc"
+			meta.TargetID = strings.TrimSpace(stringArg(args, "doc_id"))
+			break
+		}
+		meta.TargetType = "issue"
+		if isUUIDString(ref) {
+			meta.IssueID = ref
+			meta.TargetID = ref
+		} else {
+			meta.IssueIdentifier = strings.ToUpper(ref)
+		}
+		if id := strings.TrimSpace(stringArg(args, "comment_id")); toolName == toolReadText && id != "" {
+			meta.TargetType = "comment"
+			meta.TargetID = id
+		}
+
 	case toolAddComment:
 		meta.TargetType = "comment"
 		meta.Summary = summarizeText(stringArg(args, "content"), maxSummaryRunes)

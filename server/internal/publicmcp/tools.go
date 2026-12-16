@@ -2,13 +2,16 @@ package publicmcp
 
 import "github.com/multica-ai/multica/server/internal/auth"
 
-// Public MCP tool names (13 semantic tools for M1).
+// Public MCP tool names.
 const (
 	toolListWorkspaces      = "list_workspaces"
 	toolSearch              = "search"
 	toolGetProjectContext   = "get_project_context"
 	toolListIssues          = "list_issues"
 	toolGetIssue            = "get_issue"
+	toolListThreads         = "list_threads"
+	toolGetThread           = "get_thread"
+	toolReadText            = "read_text"
 	toolListDocs            = "list_docs"
 	toolGetDoc              = "get_doc"
 	toolListAgentsAndSquads = "list_agents_and_squads"
@@ -68,6 +71,23 @@ func init() {
 		"destructiveHint": false,
 		"idempotentHint":  true,
 		"openWorldHint":   false,
+	}
+	threadTool := func(name, description string) toolSpec {
+		props := map[string]any{
+			"workspace": wsProp,
+			"issue":     strProp("Issue identifier or UUID."),
+			"limit":     map[string]any{"type": "integer", "minimum": 1, "maximum": 50, "default": 20, "description": "Maximum number of threads or replies."},
+			"cursor":    strProp("Pass next_cursor from the previous page for this same issue and thread."),
+		}
+		required := []string{"issue"}
+		if name == toolGetThread {
+			props["thread_id"] = strProp("Root comment UUID from list_threads.")
+			required = append(required, "thread_id")
+		}
+		return toolSpec{name: name, definition: map[string]any{
+			"name": name, "description": description, "annotations": readAnnotations,
+			"inputSchema": map[string]any{"type": "object", "properties": props, "required": required},
+		}}
 	}
 	writeAnnotations := func(idempotent bool) map[string]any {
 		return map[string]any{
@@ -163,13 +183,41 @@ func init() {
 				"inputSchema": map[string]any{
 					"type": "object",
 					"properties": map[string]any{
-						"workspace":        wsProp,
-						"issue":            strProp("Issue identifier (e.g. MUL-123) or UUID."),
-						"include_comments": boolProp("Include comment summaries or expanded thread (default true)."),
-						"thread_id":        strProp("Optional root comment UUID to expand that specific thread instead of root summaries."),
-						"comment_limit":    intProp("Max comments when expanding a thread (default 20, max 50)."),
+						"workspace": wsProp,
+						"issue":     strProp("Issue identifier (e.g. MUL-123) or UUID."),
+						"fields": map[string]any{
+							"type": "array", "minItems": 1, "items": map[string]any{"type": "string", "enum": issueFields},
+							"description": "Select issue fields, e.g. identifier and status. Omits pins and comments by default.",
+						},
+						"include_description": boolProp("Set false to omit the description even when selected."),
+						"include_pinned":      boolProp("Include pinned comments. Defaults to include_comments when fields is omitted, otherwise false."),
+						"include_comments":    boolProp("Include summaries or an expanded thread. Defaults to true unless fields is set without thread_id."),
+						"thread_id":           strProp("Optional root comment UUID to expand that specific thread instead of root summaries."),
+						"comment_limit":       intProp("Max comments when expanding a thread (default 20, max 50)."),
 					},
 					"required": []string{"issue"},
+				},
+			},
+		},
+		threadTool(toolListThreads, "List thread summaries newest first. Follow next_cursor for older roots and use get_thread for replies."),
+		threadTool(toolGetThread, "Read a thread's root on the first page and replies newest first. Follow next_cursor for older replies. Use read_text for clipped bodies."),
+		{
+			name: toolReadText,
+			definition: map[string]any{
+				"name":        toolReadText,
+				"description": "Read exact UTF-8 chunks of a document (doc_id), issue description (issue), or comment (issue and comment_id). Append text in order and pass next_offset as offset with the same revision. Restart if the revision changes.",
+				"annotations": readAnnotations,
+				"inputSchema": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"workspace":  wsProp,
+						"doc_id":     strProp("Document UUID. Omit issue and comment_id."),
+						"issue":      strProp("Issue identifier or UUID. Omit doc_id."),
+						"comment_id": strProp("Comment UUID within the issue."),
+						"offset":     map[string]any{"type": "integer", "minimum": 0, "default": 0, "description": "Byte offset at a UTF-8 character boundary."},
+						"max_bytes":  map[string]any{"type": "integer", "minimum": 4, "maximum": maxToolResultBytes, "default": 32768, "description": "Maximum source bytes in this chunk."},
+						"revision":   map[string]any{"type": "integer", "minimum": 0, "description": "Revision from the first chunk, required when offset is positive."},
+					},
 				},
 			},
 		},

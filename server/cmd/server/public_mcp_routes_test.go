@@ -43,7 +43,8 @@ func TestPublicMCPEndToEndRoutesAndIsolation(t *testing.T) {
 	publicProject := fx.Project(t, "Public Roadmap")
 	privateProject := fx.Project(t, "Secret Project", dbfx.Cols{"visibility": "private"})
 	fx.Issue(t, "Public task", dbfx.Cols{"project_id": publicProject})
-	fx.Issue(t, "Secret task", dbfx.Cols{"project_id": privateProject})
+	secretIssue := fx.Issue(t, "Secret task", dbfx.Cols{"project_id": privateProject})
+	secretComment := fx.Comment(t, secretIssue, "Hidden comment")
 
 	router, _ := NewRouterWithOptions(testPool, realtime.NewHub(), events.New(), analytics.NoopClient{}, nil, RouterOptions{})
 
@@ -146,13 +147,15 @@ func TestPublicMCPEndToEndRoutesAndIsolation(t *testing.T) {
 		"method":  "tools/call",
 		"params": map[string]any{
 			"name":      "create_issue",
-			"arguments": map[string]any{"title": "Created via MCP", "project_id": publicProject},
+			"arguments": map[string]any{"title": "Created via MCP", "project_id": publicProject, "description": "Test description 🌍"},
 		},
 	})
 	if createErr {
 		t.Fatalf("create_issue failed: %v", createdIssue)
 	}
-	issueIdent := createdIssue["issue"].(map[string]any)["identifier"].(string)
+	issue := createdIssue["issue"].(map[string]any)
+	issueIdent := issue["identifier"].(string)
+	createdIssueID := issue["id"].(string)
 
 	_, addedComment, commentErr := callMCP(ownerRWToken, "/w/"+wsASlug+"/mcp", map[string]any{
 		"jsonrpc": "2.0",
@@ -200,7 +203,102 @@ func TestPublicMCPEndToEndRoutesAndIsolation(t *testing.T) {
 		t.Fatalf("unexpected edited doc content: %v", editedDoc["doc"])
 	}
 
+	// Read back the same records with only mcp:read, following the server's continuations.
+	callRead := func(token, name string, args map[string]any) (int, map[string]any, bool) {
+		t.Helper()
+		return callMCP(token, "/w/"+wsASlug+"/mcp", map[string]any{
+			"jsonrpc": "2.0",
+			"id":      name,
+			"method":  "tools/call",
+			"params":  map[string]any{"name": name, "arguments": args},
+		})
+	}
+	read := func(name string, args map[string]any) map[string]any {
+		t.Helper()
+		status, payload, isErr := callRead(ownerROToken, name, args)
+		if status != http.StatusOK || isErr || payload == nil {
+			t.Fatalf("%s failed: status=%d payload=%v", name, status, payload)
+		}
+		return payload
+	}
+	projected := read("get_issue", map[string]any{"issue": issueIdent, "fields": []string{"identifier", "status"}})
+	fields, _ := projected["issue"].(map[string]any)
+	if len(projected) != 2 || projected["workspace"] != wsASlug || len(fields) != 2 ||
+		fields["identifier"] != issueIdent || fields["status"] != issue["status"] {
+		t.Fatalf("unexpected issue fields: %v", projected)
+	}
+	description := read("read_text", map[string]any{"issue": issueIdent})
+	if description["text"] != "Test description 🌍" || description["revision"] == nil {
+		t.Fatalf("unexpected description: %v", description)
+	}
+
+	comment := addedComment["comment"].(map[string]any)
+	rootID := comment["id"].(string)
+	for _, tc := range []struct {
+		args   map[string]any
+		record map[string]any
+	}{
+		{map[string]any{"doc_id": docID}, editedDoc["doc"].(map[string]any)},
+		{map[string]any{"issue": issueIdent, "comment_id": rootID}, comment},
+	} {
+		tc.args["max_bytes"] = 4
+		page := read("read_text", tc.args)
+		content := tc.record["content"].(string)
+		if page["text"] != content[:4] || page["revision"] != tc.record["revision"] || page["next_offset"] != float64(4) {
+			t.Fatalf("unexpected first read_text page: %v", page)
+		}
+		delete(tc.args, "max_bytes")
+		tc.args["offset"], tc.args["revision"] = page["next_offset"], page["revision"]
+		if rest := read("read_text", tc.args); rest["text"] != content[4:] || rest["next_offset"] != nil {
+			t.Fatalf("unexpected final read_text page: %v", rest)
+		}
+	}
+
+	now := time.Now().UTC()
+	otherRoot := fx.Comment(t, createdIssueID, "Earlier thread", dbfx.Cols{"created_at": now.Add(-time.Hour)})
+	older := fx.Comment(t, createdIssueID, "Earlier reply", dbfx.Cols{"parent_id": rootID, "created_at": now})
+	newer := fx.Comment(t, createdIssueID, "Later reply", dbfx.Cols{"parent_id": rootID, "created_at": now.Add(time.Second)})
+	for _, tc := range []struct {
+		name, key string
+		args      map[string]any
+		want      []string
+	}{
+		{"list_threads", "threads", map[string]any{"issue": issueIdent, "limit": 1}, []string{rootID, otherRoot}},
+		{"get_thread", "replies", map[string]any{"issue": issueIdent, "thread_id": rootID, "limit": 1}, []string{newer, older}},
+	} {
+		for i, wantID := range tc.want {
+			page := read(tc.name, tc.args)
+			items, _ := page[tc.key].([]any)
+			if len(items) != 1 || items[0].(map[string]any)["id"] != wantID {
+				t.Fatalf("%s page %d: want %s, got %v", tc.name, i+1, wantID, page)
+			}
+			if tc.name == "get_thread" {
+				root, present := page["root"]
+				if present != (i == 0) || (present && root.(map[string]any)["id"] != rootID) {
+					t.Fatalf("unexpected root on page %d: %v", i+1, page)
+				}
+			}
+			cursor, _ := page["next_cursor"].(string)
+			if (cursor != "") != (i == 0) {
+				t.Fatalf("%s page %d: unexpected cursor %q", tc.name, i+1, cursor)
+			}
+			tc.args["cursor"] = cursor
+		}
+	}
+
 	// 5. Private project isolation: non-member memberUser must NOT see Secret Project or Secret task over MCP.
+	for name, args := range map[string]map[string]any{
+		"list_threads": {"issue": secretIssue},
+		"get_thread":   {"issue": secretIssue, "thread_id": secretComment},
+		"read_text":    {"issue": secretIssue, "comment_id": secretComment},
+	} {
+		status, payload, isErr := callRead(memberROToken, name, args)
+		message, _ := payload["error"].(string)
+		if status != http.StatusOK || !isErr || !strings.Contains(message, "API error (404)") {
+			t.Fatalf("%s: expected private issue to be hidden, got status=%d payload=%v", name, status, payload)
+		}
+	}
+
 	_, secretProjPayload, secretProjErr := callMCP(memberROToken, "/w/"+wsASlug+"/mcp", map[string]any{
 		"jsonrpc": "2.0",
 		"id":      8,
@@ -392,7 +490,6 @@ func TestPublicMCPEndToEndRoutesAndIsolation(t *testing.T) {
 	}
 	ownerJWT := signTestJWT(fx.UserID, "owner@example.test")
 	memberJWT := signTestJWT(memberUser, "member@example.test")
-	createdIssueID := createdIssue["issue"].(map[string]any)["id"].(string)
 
 	namedMCPToken := mintNamedScopedPATDirect(t, fx.UserID, "Claude Code · Alpha", []string{auth.PATScopeMCPRead, auth.PATScopeMCPWrite}, wsA)
 	_, mcpCommentRes, mcpCommentErr := callMCP(namedMCPToken, "/w/"+wsASlug+"/mcp", map[string]any{

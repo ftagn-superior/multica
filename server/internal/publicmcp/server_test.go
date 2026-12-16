@@ -362,6 +362,51 @@ func TestMethodNotAllowedOnGet(t *testing.T) {
 	}
 }
 
+var writeToolNames = []string{"create_issue", "update_issue", "add_comment", "create_doc", "edit_doc"}
+
+func assertToolList(t *testing.T, rec *httptest.ResponseRecorder, allowWrite bool) {
+	t.Helper()
+	wantReadOnly := make(map[string]bool)
+	for _, name := range []string{
+		"list_workspaces", "search", "get_project_context", "list_issues", "get_issue",
+		"list_threads", "get_thread", "read_text", "list_docs", "get_doc", "list_agents_and_squads",
+	} {
+		wantReadOnly[name] = true
+	}
+	if allowWrite {
+		for _, name := range writeToolNames {
+			wantReadOnly[name] = false
+		}
+	}
+
+	var listResp struct {
+		Result struct {
+			Tools []struct {
+				Name        string `json:"name"`
+				Annotations struct {
+					ReadOnlyHint *bool `json:"readOnlyHint"`
+				} `json:"annotations"`
+			} `json:"tools"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &listResp); err != nil {
+		t.Fatalf("unmarshal tools/list: %v", err)
+	}
+	for _, tool := range listResp.Result.Tools {
+		want, ok := wantReadOnly[tool.Name]
+		if !ok {
+			t.Fatalf("unexpected or duplicate tool %q in tools/list", tool.Name)
+		}
+		if hint := tool.Annotations.ReadOnlyHint; hint == nil || *hint != want {
+			t.Fatalf("tools/list: expected %q to declare readOnlyHint=%t", tool.Name, want)
+		}
+		delete(wantReadOnly, tool.Name)
+	}
+	if len(wantReadOnly) != 0 {
+		t.Fatalf("tools/list missing tools (name to readOnlyHint): %v", wantReadOnly)
+	}
+}
+
 func TestReadOnlyScopeHidesAndDeniesWriteTools(t *testing.T) {
 	var calls []recordedCall
 	svc := New(Config{Backend: newFakeBackend(t, &calls)})
@@ -370,33 +415,11 @@ func TestReadOnlyScopeHidesAndDeniesWriteTools(t *testing.T) {
 		Scopes: []string{auth.PATScopeMCPRead},
 	}
 
-	// tools/list must expose only the 8 read tools.
-	rec := postMCP(t, svc, "/mcp", readOnlyPAT, map[string]any{
-		"jsonrpc": "2.0",
-		"id":      1,
-		"method":  "tools/list",
-	})
-	var listResp struct {
-		Result struct {
-			Tools []struct {
-				Name string `json:"name"`
-			} `json:"tools"`
-		} `json:"result"`
-	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &listResp); err != nil {
-		t.Fatalf("unmarshal tools/list: %v", err)
-	}
-	if len(listResp.Result.Tools) != 8 {
-		t.Fatalf("read-only tools count = %d, want 8", len(listResp.Result.Tools))
-	}
-	for _, tool := range listResp.Result.Tools {
-		if spec, _ := lookupTool(tool.Name); spec.write {
-			t.Fatalf("write tool %q leaked in read-only tools/list", tool.Name)
-		}
-	}
+	rec := postMCP(t, svc, "/mcp", readOnlyPAT, map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+	assertToolList(t, rec, false)
 
 	// Calling a write tool directly must be denied before hitting backend.
-	for _, writeTool := range []string{toolCreateIssue, toolUpdateIssue, toolAddComment, toolCreateDoc, toolEditDoc} {
+	for _, writeTool := range writeToolNames {
 		rec := postMCP(t, svc, "/w/acme/mcp", readOnlyPAT, map[string]any{
 			"jsonrpc": "2.0",
 			"id":      2,
@@ -543,7 +566,7 @@ func TestWorkspaceSelectorLockVersusDefault(t *testing.T) {
 	})
 }
 
-func TestAll13ToolsHappyPathAndActorStamp(t *testing.T) {
+func TestToolsHappyPathAndActorStamp(t *testing.T) {
 	var calls []recordedCall
 	svc := New(Config{Backend: newFakeBackend(t, &calls), AppURL: "https://multica.ai"})
 	rwPAT := middleware.PATAuth{
@@ -552,17 +575,8 @@ func TestAll13ToolsHappyPathAndActorStamp(t *testing.T) {
 		Scopes:      []string{auth.PATScopeMCPRead, auth.PATScopeMCPWrite},
 	}
 
-	// 1. tools/list returns all 13 tools
 	rec := postMCP(t, svc, "/w/acme/mcp", rwPAT, map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
-	var listResp struct {
-		Result struct {
-			Tools []any `json:"tools"`
-		} `json:"result"`
-	}
-	_ = json.Unmarshal(rec.Body.Bytes(), &listResp)
-	if len(listResp.Result.Tools) != 13 {
-		t.Fatalf("tools/list count = %d, want 13", len(listResp.Result.Tools))
-	}
+	assertToolList(t, rec, true)
 
 	callTool := func(name string, args map[string]any) map[string]any {
 		t.Helper()

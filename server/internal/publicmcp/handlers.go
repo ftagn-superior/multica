@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -46,6 +47,10 @@ func (s *Service) runTool(ctx context.Context, cc *callContext, name string, arg
 		res, err = s.handleListIssues(ctx, cc, ws, args)
 	case toolGetIssue:
 		res, err = s.handleGetIssue(ctx, cc, ws, args)
+	case toolListThreads, toolGetThread:
+		res, err = s.handleThreadPage(ctx, cc, ws, name, args)
+	case toolReadText:
+		res, err = s.handleReadText(ctx, cc, ws, args)
 	case toolListDocs:
 		res, err = s.handleListDocs(ctx, cc, ws, args)
 	case toolGetDoc:
@@ -68,15 +73,20 @@ func (s *Service) runTool(ctx context.Context, cc *callContext, name string, arg
 	return res, ws, err
 }
 
-func (s *Service) invokeBackend(ctx context.Context, cc *callContext, method, path string, workspaceID string, body any, extraHeaders map[string]string) (int, []byte, error) {
+func (s *Service) invokeJSON(ctx context.Context, cc *callContext, method, path string, workspaceID string, body any, extraHeaders map[string]string, out any) error {
+	_, err := s.invokeJSONWithHeaders(ctx, cc, method, path, workspaceID, body, extraHeaders, out)
+	return err
+}
+
+func (s *Service) invokeJSONWithHeaders(ctx context.Context, cc *callContext, method, path string, workspaceID string, body any, extraHeaders map[string]string, out any) (http.Header, error) {
 	if s.backend == nil {
-		return 0, nil, fmt.Errorf("MCP backend is not configured")
+		return nil, fmt.Errorf("MCP backend is not configured")
 	}
 	var bodyReader *bytes.Reader
 	if body != nil {
 		raw, err := json.Marshal(body)
 		if err != nil {
-			return 0, nil, fmt.Errorf("marshal request: %w", err)
+			return nil, fmt.Errorf("marshal request: %w", err)
 		}
 		bodyReader = bytes.NewReader(raw)
 	} else {
@@ -88,7 +98,7 @@ func (s *Service) invokeBackend(ctx context.Context, cc *callContext, method, pa
 	innerCtx = middleware.WithMCPClientLabel(innerCtx, resolveMCPClientLabel(cc))
 	req, err := http.NewRequestWithContext(innerCtx, method, path, bodyReader)
 	if err != nil {
-		return 0, nil, err
+		return nil, err
 	}
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
@@ -106,24 +116,16 @@ func (s *Service) invokeBackend(ctx context.Context, cc *callContext, method, pa
 
 	rec := httptest.NewRecorder()
 	s.backend.ServeHTTP(rec, req)
-	return rec.Code, rec.Body.Bytes(), nil
-}
-
-func (s *Service) invokeJSON(ctx context.Context, cc *callContext, method, path string, workspaceID string, body any, extraHeaders map[string]string, out any) error {
-	status, raw, err := s.invokeBackend(ctx, cc, method, path, workspaceID, body, extraHeaders)
-	if err != nil {
-		return err
-	}
+	status, raw := rec.Code, rec.Body.Bytes()
 	if status < 200 || status >= 300 {
-		return fmt.Errorf("%s", extractAPIError(status, raw))
+		return nil, fmt.Errorf("%s", extractAPIError(status, raw))
 	}
-	if out == nil || len(bytes.TrimSpace(raw)) == 0 {
-		return nil
+	if out != nil && len(bytes.TrimSpace(raw)) > 0 {
+		if err := json.Unmarshal(raw, out); err != nil {
+			return nil, fmt.Errorf("decode response: %w", err)
+		}
 	}
-	if err := json.Unmarshal(raw, out); err != nil {
-		return fmt.Errorf("decode response: %w", err)
-	}
-	return nil
+	return rec.Header(), nil
 }
 
 func extractAPIError(status int, raw []byte) string {
@@ -565,17 +567,57 @@ func (s *Service) handleListIssues(ctx context.Context, cc *callContext, ws work
 	}, nil
 }
 
+var issueFields = []string{
+	"id", "identifier", "workspace_id", "number", "url", "title", "description", "revision", "description_revision",
+	"status", "status_name", "status_category", "priority", "assignee_type", "assignee_id", "creator_type", "creator_id",
+	"project_id", "parent_issue_id", "requester_id", "position", "stage", "start_date", "due_date", "created_at",
+	"updated_at", "last_activity_at", "blocked_by", "blocked_count", "blocking", "duplicate_of", "labels", "attachments",
+	"reactions", "metadata", "properties", "source_context", "autopilot_origin",
+}
+
+func selectedIssueFields(args map[string]any) ([]string, error) {
+	for _, key := range []string{"include_description", "include_pinned", "include_comments"} {
+		if v, ok := args[key]; ok {
+			if _, valid := v.(bool); !valid {
+				return nil, fmt.Errorf("%s must be a boolean", key)
+			}
+		}
+	}
+	raw, ok := args["fields"]
+	if !ok {
+		return nil, nil
+	}
+	fields, ok := raw.([]any)
+	if !ok || len(fields) == 0 {
+		return nil, fmt.Errorf("fields must be a non-empty array of issue field names")
+	}
+	selected := make([]string, 0, len(fields))
+	for _, field := range fields {
+		key := stringVal(field)
+		if !slices.Contains(issueFields, key) {
+			return nil, fmt.Errorf("unsupported issue field")
+		}
+		selected = append(selected, key)
+	}
+	return selected, nil
+}
+
 func (s *Service) handleGetIssue(ctx context.Context, cc *callContext, ws workspaceSummary, args map[string]any) (any, error) {
 	issueRef := strings.TrimSpace(stringArg(args, "issue"))
 	if issueRef == "" {
 		return nil, fmt.Errorf("issue is required")
 	}
-	includeComments := boolArg(args, "include_comments", true)
+	fields, err := selectedIssueFields(args)
+	if err != nil {
+		return nil, err
+	}
 	threadID := strings.TrimSpace(stringArg(args, "thread_id"))
+	includeComments := boolArg(args, "include_comments", fields == nil || threadID != "")
+	includePinned := boolArg(args, "include_pinned", includeComments && fields == nil)
 	commentLimit := clampInt(intArg(args, "comment_limit", 20), 1, 50)
 
 	issuePath := "/api/issues/" + url.PathEscape(issueRef)
-	if includeComments {
+	if includePinned {
 		// One issue read brings the pins along instead of a second
 		// authorized lookup of the same issue (MUL-11318).
 		issuePath += "?include=pinned_comments"
@@ -598,15 +640,30 @@ func (s *Service) handleGetIssue(ctx context.Context, cc *callContext, ws worksp
 		issue["url"] = u
 	}
 
+	issueID := stringVal(issue["id"])
+	if fields != nil {
+		selected := make(map[string]any, len(fields))
+		for _, field := range fields {
+			if value, ok := issue[field]; ok {
+				selected[field] = value
+			}
+		}
+		issue = selected
+	}
+	if !boolArg(args, "include_description", true) {
+		delete(issue, "description")
+	}
 	out := map[string]any{
 		"workspace": ws.Slug,
 		"issue":     issue,
+	}
+	if includePinned {
+		out["pinned_comments"] = nonNilSlice(pinned)
 	}
 	if !includeComments {
 		return out, nil
 	}
 
-	issueID := stringVal(issue["id"])
 	if issueID == "" {
 		issueID = issueRef
 	}
@@ -621,16 +678,25 @@ func (s *Service) handleGetIssue(ctx context.Context, cc *callContext, ws worksp
 		params.Set("summary", "true")
 	}
 	var comments []map[string]any
-	if err := s.invokeJSON(ctx, cc, http.MethodGet, "/api/issues/"+url.PathEscape(issueID)+"/comments?"+params.Encode(), ws.ID, nil, nil, &comments); err != nil {
+	headers, err := s.invokeJSONWithHeaders(ctx, cc, http.MethodGet, "/api/issues/"+url.PathEscape(issueID)+"/comments?"+params.Encode(), ws.ID, nil, nil, &comments)
+	if err != nil {
 		return nil, err
 	}
 
-	out["pinned_comments"] = nonNilSlice(pinned)
 	if threadID != "" {
 		out["thread_id"] = threadID
 		out["comments"] = nonNilSlice(comments)
 	} else {
 		out["comment_threads"] = nonNilSlice(comments)
+	}
+	if headers.Get("X-Comments-Truncated") == "true" || headers.Get("X-Multica-Next-Before") != "" {
+		field := "comment_threads"
+		if threadID != "" {
+			field = "comments"
+		}
+		out["truncated"] = true
+		out["truncated_fields"] = []string{field}
+		out["continuation"] = resultContinuation(toolGetIssue, out)
 	}
 	return out, nil
 }
@@ -1042,6 +1108,26 @@ func intArg(args map[string]any, key string, fallback int) int {
 	default:
 		return fallback
 	}
+}
+
+// Paging arguments must never silently round or reset to the first page.
+func optionalInt(args map[string]any, key string, fallback, low, high int) (int, error) {
+	raw, ok := args[key]
+	if !ok {
+		return fallback, nil
+	}
+	n := intVal(raw)
+	switch v := raw.(type) {
+	case float64:
+		ok = float64(n) == v
+	case int, int64:
+	default:
+		ok = false
+	}
+	if !ok || n < low || n > high {
+		return 0, fmt.Errorf("%s must be an integer from %d to %d", key, low, high)
+	}
+	return n, nil
 }
 
 func stringSliceArg(args map[string]any, key string) []string {
